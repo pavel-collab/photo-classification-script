@@ -12,7 +12,7 @@ Photo Classifier — классификация фотографий по кат
 
 Скрипт берёт каталог с фотографиями, по сети обращается к Ollama (мультимодальная
 модель) и раскладывает снимки по заданным категориям. Результат — JSON-словарь
-{путь_к_фото: категория}.
+{путь_к_фото: {"category": категория, "description": короткое описание}}.
 
 Запуск (зависимости ставит uv автоматически):
     uv run photo_classifier.py                 # интерактивное меню
@@ -140,10 +140,11 @@ def classify_image(
     host: str, model: str, image_path: Path, categories: list[str], timeout: float
 ) -> tuple[str, str]:
     """
-    Отправляет одно фото в Ollama и возвращает (категория, обоснование).
+    Отправляет одно фото в Ollama и возвращает (категория, описание).
 
     Категорию модель обязана выбрать из enum (categories + «другое») — это
     гарантирует, что ответ всегда попадёт в один из известных классов.
+    Описание — короткая (одна строка) характеристика содержимого снимка.
     """
     b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
     allowed = categories + [FALLBACK_CATEGORY]
@@ -151,7 +152,9 @@ def classify_image(
     prompt = (
         "Определи, к какой одной категории относится эта фотография.\n"
         "Доступные категории: " + ", ".join(allowed) + ".\n"
-        f"Если ни одна не подходит, выбери «{FALLBACK_CATEGORY}». "
+        f"Если ни одна не подходит, выбери «{FALLBACK_CATEGORY}».\n"
+        "Также дай очень короткое (одна строка, до 10 слов) описание того, "
+        "что изображено на фотографии, на русском языке.\n"
         "Ответь строго в JSON."
     )
 
@@ -160,9 +163,9 @@ def classify_image(
         "type": "object",
         "properties": {
             "category": {"type": "string", "enum": allowed},
-            "reason": {"type": "string"},
+            "description": {"type": "string"},
         },
-        "required": ["category"],
+        "required": ["category", "description"],
     }
 
     payload = {
@@ -181,7 +184,9 @@ def classify_image(
     category = data.get("category", FALLBACK_CATEGORY)
     if category not in allowed:
         category = FALLBACK_CATEGORY
-    return category, data.get("reason", "")
+    # Описание сворачиваем в одну строку на случай, если модель вернёт перенос.
+    description = " ".join(str(data.get("description", "")).split())
+    return category, description
 
 
 # --- Сбор файлов и запуск классификации ------------------------------------
@@ -233,7 +238,7 @@ def run_classification(
     else:
         console.print(f"[green]Найдено фотографий:[/] {len(images)}\n")
 
-    results: dict[str, str] = {}
+    results: dict[str, dict[str, str]] = {}
     errors: list[tuple[str, str]] = []
 
     progress = Progress(
@@ -249,12 +254,15 @@ def run_classification(
         for img in images:
             progress.update(task, description=f"[cyan]{img.name}")
             try:
-                category, _reason = classify_image(
+                category, description = classify_image(
                     host, model, img, categories, timeout=120
                 )
-                results[str(img)] = category
+                results[str(img)] = {
+                    "category": category,
+                    "description": description,
+                }
             except Exception as exc:  # noqa: BLE001
-                results[str(img)] = FALLBACK_CATEGORY
+                results[str(img)] = {"category": FALLBACK_CATEGORY, "description": ""}
                 errors.append((img.name, str(exc)))
             progress.advance(task)
 
@@ -265,7 +273,7 @@ def run_classification(
 
 
 def _print_summary(
-    results: dict[str, str],
+    results: dict[str, dict[str, str]],
     categories: list[str],
     errors: list[tuple[str, str]],
     output: Path,
@@ -275,7 +283,8 @@ def _print_summary(
     table.add_column("Фото", justify="right", style="green")
 
     counts: dict[str, int] = {}
-    for cat in results.values():
+    for item in results.values():
+        cat = item["category"]
         counts[cat] = counts.get(cat, 0) + 1
 
     for cat in categories + [FALLBACK_CATEGORY]:

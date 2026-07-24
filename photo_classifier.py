@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -199,7 +200,7 @@ def collect_images(directory: Path, recursive: bool) -> list[Path]:
 
 def run_classification(
     cfg: dict, directory: Path, recursive: bool, output: Path
-) -> None:
+) -> dict:
     host, model, categories = cfg["host"], cfg["model"], cfg["categories"]
     limit_view = parse_limit(cfg.get("limit"))
     limit_str = "нет" if limit_view is None else str(limit_view)
@@ -220,13 +221,13 @@ def run_classification(
     if not ok:
         console.print(f"[bold red]✗ Нет связи с Ollama:[/] {msg}")
         console.print("[yellow]Проверь параметр host в конфигурации.[/]")
-        return
+        return {}
     console.print(f"[green]✓ Ollama на связи[/] ([dim]{msg}[/])")
 
     images = collect_images(directory, recursive)
     if not images:
         console.print(f"[yellow]В каталоге не найдено изображений[/] ({directory})")
-        return
+        return {}
 
     limit = parse_limit(cfg.get("limit"))
     if limit is not None and len(images) > limit:
@@ -270,6 +271,7 @@ def run_classification(
         json.dump(results, f, ensure_ascii=False, indent=2)
 
     _print_summary(results, categories, errors, output)
+    return results
 
 
 def _print_summary(
@@ -304,6 +306,131 @@ def _print_summary(
             console.print(f"  [dim]… и ещё {len(errors) - 5}[/]")
 
     console.print(f"\n[bold green]✓ Результат сохранён:[/] {output}")
+
+
+# --- Раскладка фото по каталогам -------------------------------------------
+
+
+def category_to_dirname(category: str) -> str:
+    """
+    Превращает название категории в безопасное имя каталога.
+
+    Разделители пути («/», «\\») заменяются на дефис, лишние пробелы
+    схлопываются. Например «праздник / вечеринка» → «праздник - вечеринка».
+    """
+    name = category.replace("/", "-").replace("\\", "-")
+    name = " ".join(name.split())
+    return name or FALLBACK_CATEGORY
+
+
+def _unique_target(target: Path) -> Path:
+    """Подбирает несуществующее имя, добавляя _1, _2… при коллизии имён."""
+    if not target.exists():
+        return target
+    stem, suffix = target.stem, target.suffix
+    i = 1
+    while True:
+        candidate = target.with_name(f"{stem}_{i}{suffix}")
+        if not candidate.exists():
+            return candidate
+        i += 1
+
+
+def load_results(path: Path) -> dict:
+    """Читает JSON с результатами классификации."""
+    with path.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _extract_category(info) -> str:
+    """
+    Достаёт категорию из записи результата.
+
+    Поддерживает и новый формат {"category": ..., "description": ...},
+    и старый, где значением была просто строка-категория.
+    """
+    if isinstance(info, dict):
+        return info.get("category", FALLBACK_CATEGORY)
+    return str(info)
+
+
+def organize_photos(
+    results: dict,
+    dest_root: Path,
+    move: bool = True,
+) -> tuple[int, list[tuple[str, str]]]:
+    """
+    Раскладывает фото по подкаталогам dest_root/<категория> из результатов.
+
+    move=True — переносит файлы, move=False — копирует. Возвращает
+    (сколько успешно обработано, список ошибок [(имя, причина)]).
+    """
+    processed = 0
+    errors: list[tuple[str, str]] = []
+
+    for src_str, info in results.items():
+        src = Path(src_str)
+        category = _extract_category(info)
+        if not src.exists():
+            errors.append((src.name, "файл не найден"))
+            continue
+
+        target_dir = dest_root / category_to_dirname(category)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = _unique_target(target_dir / src.name)
+        try:
+            if move:
+                shutil.move(str(src), str(target))
+            else:
+                shutil.copy2(str(src), str(target))
+            processed += 1
+        except Exception as exc:  # noqa: BLE001
+            errors.append((src.name, str(exc)))
+
+    return processed, errors
+
+
+def run_organize(results: dict, dest_root: Path, move: bool) -> None:
+    """Запускает раскладку и печатает сводку по каталогам."""
+    if not results:
+        console.print("[yellow]Нет данных для раскладки.[/]")
+        return
+
+    counts: dict[str, int] = {}
+    for info in results.values():
+        cat = category_to_dirname(_extract_category(info))
+        counts[cat] = counts.get(cat, 0) + 1
+
+    verb = "перенос" if move else "копирование"
+    console.print(
+        Panel(
+            f"[bold]Куда:[/] {dest_root}\n"
+            f"[bold]Режим:[/] {verb}\n"
+            f"[bold]Каталогов:[/] {len(counts)}",
+            title="[cyan]Раскладка по каталогам[/]",
+            border_style="cyan",
+        )
+    )
+
+    processed, errors = organize_photos(results, dest_root, move=move)
+
+    table = Table(title="Разложено по каталогам", border_style="cyan")
+    table.add_column("Каталог", style="bold")
+    table.add_column("Фото", justify="right", style="green")
+    for cat in sorted(counts):
+        table.add_row(cat, str(counts[cat]))
+    console.print()
+    console.print(table)
+
+    if errors:
+        console.print(f"\n[yellow]⚠ Не удалось обработать: {len(errors)}[/]")
+        for name, err in errors[:5]:
+            console.print(f"  [dim]• {name}: {err}[/]")
+        if len(errors) > 5:
+            console.print(f"  [dim]… и ещё {len(errors) - 5}[/]")
+
+    action = "перенесено" if move else "скопировано"
+    console.print(f"\n[bold green]✓ Успешно {action}:[/] {processed}")
 
 
 # --- Интерактивное меню ----------------------------------------------------
@@ -388,6 +515,19 @@ def edit_connection(cfg: dict) -> None:
         console.print(f"[red]✗ Нет связи:[/] {msg}")
 
 
+def _prompt_organize(results: dict, default_dest: Path) -> None:
+    """Спрашивает параметры раскладки и запускает её."""
+    dest_raw = Prompt.ask(
+        "Каталог назначения (внутри создадутся папки-категории)",
+        default=str(default_dest),
+    ).strip().strip('"')
+    dest_root = Path(dest_raw).expanduser()
+    move = Confirm.ask(
+        "Переносить файлы? (нет — копировать)", default=True
+    )
+    run_organize(results, dest_root, move=move)
+
+
 def interactive_menu(cfg: dict) -> None:
     while True:
         banner()
@@ -395,11 +535,14 @@ def interactive_menu(cfg: dict) -> None:
         console.print(
             "\n[bold]Меню:[/]\n"
             "  [cyan]1[/] — Классифицировать каталог\n"
-            "  [cyan]2[/] — Настроить категории\n"
-            "  [cyan]3[/] — Настроить подключение (host / model)\n"
-            "  [cyan]4[/] — Выход"
+            "  [cyan]2[/] — Разложить фото по папкам (из result.json)\n"
+            "  [cyan]3[/] — Настроить категории\n"
+            "  [cyan]4[/] — Настроить подключение (host / model)\n"
+            "  [cyan]5[/] — Выход"
         )
-        choice = Prompt.ask("Выбор", choices=["1", "2", "3", "4"], default="1")
+        choice = Prompt.ask(
+            "Выбор", choices=["1", "2", "3", "4", "5"], default="1"
+        )
 
         if choice == "1":
             raw = Prompt.ask("Путь к каталогу с фотографиями").strip().strip('"')
@@ -409,14 +552,36 @@ def interactive_menu(cfg: dict) -> None:
                 continue
             recursive = Confirm.ask("Искать во вложенных папках?", default=False)
             out_raw = Prompt.ask("Файл результата", default="result.json").strip()
-            run_classification(cfg, directory, recursive, Path(out_raw).expanduser())
+            results = run_classification(
+                cfg, directory, recursive, Path(out_raw).expanduser()
+            )
+            if results and Confirm.ask(
+                "\nРазложить фото по папкам-категориям?", default=False
+            ):
+                _prompt_organize(results, directory)
             console.print()
             Prompt.ask("[dim]Enter — продолжить[/]", default="")
         elif choice == "2":
-            edit_categories(cfg)
+            res_raw = Prompt.ask(
+                "Файл с результатами классификации", default="result.json"
+            ).strip().strip('"')
+            res_path = Path(res_raw).expanduser()
+            if not res_path.is_file():
+                console.print(f"[red]Файл не найден:[/] {res_path}")
+                continue
+            try:
+                results = load_results(res_path)
+            except Exception as exc:  # noqa: BLE001
+                console.print(f"[red]Не удалось прочитать JSON:[/] {exc}")
+                continue
+            _prompt_organize(results, Path.cwd())
+            console.print()
+            Prompt.ask("[dim]Enter — продолжить[/]", default="")
         elif choice == "3":
-            edit_connection(cfg)
+            edit_categories(cfg)
         elif choice == "4":
+            edit_connection(cfg)
+        elif choice == "5":
             console.print("[magenta]Пока![/]")
             break
 
@@ -439,6 +604,20 @@ def main() -> None:
     parser.add_argument(
         "-r", "--recursive", action="store_true", help="Искать во вложенных папках."
     )
+    parser.add_argument(
+        "--organize",
+        action="store_true",
+        help="После классификации разложить фото по папкам-категориям.",
+    )
+    parser.add_argument(
+        "--dest",
+        help="Каталог назначения для раскладки (по умолчанию — исходный каталог).",
+    )
+    parser.add_argument(
+        "--copy",
+        action="store_true",
+        help="При раскладке копировать файлы, а не переносить.",
+    )
     args = parser.parse_args()
 
     cfg = load_config()
@@ -454,7 +633,13 @@ def main() -> None:
     if not directory.is_dir():
         console.print(f"[red]Каталог не найден:[/] {directory}")
         sys.exit(1)
-    run_classification(cfg, directory, args.recursive, Path(args.output).expanduser())
+    results = run_classification(
+        cfg, directory, args.recursive, Path(args.output).expanduser()
+    )
+
+    if args.organize and results:
+        dest_root = Path(args.dest).expanduser() if args.dest else directory
+        run_organize(results, dest_root, move=not args.copy)
 
 
 if __name__ == "__main__":

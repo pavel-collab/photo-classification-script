@@ -137,15 +137,46 @@ def check_connection(host: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def extract_metrics(resp: dict) -> dict:
+    """
+    Достаёт метрики вызова из ответа Ollama.
+
+    Ollama отдаёт длительности в наносекундах — переводим их в миллисекунды.
+    input_tokens (prompt_eval_count) включает токены изображения, поэтому для
+    vision-моделей оно заметно больше output_tokens (eval_count).
+    """
+    ns_to_ms = lambda ns: round(ns / 1e6, 1) if ns else 0.0  # noqa: E731
+
+    input_tokens = resp.get("prompt_eval_count", 0) or 0
+    output_tokens = resp.get("eval_count", 0) or 0
+    eval_duration = resp.get("eval_duration", 0) or 0
+    tok_per_sec = (
+        round(output_tokens / eval_duration * 1e9, 1)
+        if eval_duration and output_tokens
+        else None
+    )
+
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_ms": ns_to_ms(resp.get("total_duration", 0)),
+        "load_ms": ns_to_ms(resp.get("load_duration", 0)),
+        "prompt_eval_ms": ns_to_ms(resp.get("prompt_eval_duration", 0)),
+        "eval_ms": ns_to_ms(eval_duration),
+        "tok_per_sec": tok_per_sec,
+    }
+
+
 def classify_image(
     host: str, model: str, image_path: Path, categories: list[str], timeout: float
-) -> tuple[str, str]:
+) -> tuple[str, str, dict]:
     """
-    Отправляет одно фото в Ollama и возвращает (категория, описание).
+    Отправляет одно фото в Ollama и возвращает (категория, описание, метрики).
 
     Категорию модель обязана выбрать из enum (categories + «другое») — это
     гарантирует, что ответ всегда попадёт в один из известных классов.
     Описание — короткая (одна строка) характеристика содержимого снимка.
+    Метрики — токены и длительности вызова (см. extract_metrics).
     """
     b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
     allowed = categories + [FALLBACK_CATEGORY]
@@ -179,7 +210,8 @@ def classify_image(
 
     r = httpx.post(f"{normalize_host(host)}/api/chat", json=payload, timeout=timeout)
     r.raise_for_status()
-    content = r.json()["message"]["content"]
+    resp = r.json()
+    content = resp["message"]["content"]
     data = json.loads(content)
 
     category = data.get("category", FALLBACK_CATEGORY)
@@ -187,7 +219,7 @@ def classify_image(
         category = FALLBACK_CATEGORY
     # Описание сворачиваем в одну строку на случай, если модель вернёт перенос.
     description = " ".join(str(data.get("description", "")).split())
-    return category, description
+    return category, description, extract_metrics(resp)
 
 
 # --- Сбор файлов и запуск классификации ------------------------------------
@@ -199,7 +231,11 @@ def collect_images(directory: Path, recursive: bool) -> list[Path]:
 
 
 def run_classification(
-    cfg: dict, directory: Path, recursive: bool, output: Path
+    cfg: dict,
+    directory: Path,
+    recursive: bool,
+    output: Path,
+    stats_output: Path | None = None,
 ) -> dict:
     host, model, categories = cfg["host"], cfg["model"], cfg["categories"]
     limit_view = parse_limit(cfg.get("limit"))
@@ -240,6 +276,7 @@ def run_classification(
         console.print(f"[green]Найдено фотографий:[/] {len(images)}\n")
 
     results: dict[str, dict[str, str]] = {}
+    metrics_per_photo: dict[str, dict] = {}
     errors: list[tuple[str, str]] = []
 
     progress = Progress(
@@ -255,13 +292,14 @@ def run_classification(
         for img in images:
             progress.update(task, description=f"[cyan]{img.name}")
             try:
-                category, description = classify_image(
+                category, description, metrics = classify_image(
                     host, model, img, categories, timeout=120
                 )
                 results[str(img)] = {
                     "category": category,
                     "description": description,
                 }
+                metrics_per_photo[str(img)] = metrics
             except Exception as exc:  # noqa: BLE001
                 results[str(img)] = {"category": FALLBACK_CATEGORY, "description": ""}
                 errors.append((img.name, str(exc)))
@@ -271,6 +309,9 @@ def run_classification(
         json.dump(results, f, ensure_ascii=False, indent=2)
 
     _print_summary(results, categories, errors, output)
+
+    stats_path = stats_output or output.with_name(f"{output.stem}_stats.json")
+    write_stats(metrics_per_photo, model, stats_path)
     return results
 
 
@@ -306,6 +347,104 @@ def _print_summary(
             console.print(f"  [dim]… и ещё {len(errors) - 5}[/]")
 
     console.print(f"\n[bold green]✓ Результат сохранён:[/] {output}")
+
+
+# --- Статистика вызовов Ollama ---------------------------------------------
+
+
+def build_summary(metrics_per_photo: dict[str, dict], model: str) -> dict:
+    """Агрегирует per-photo метрики в сводку по всему прогону."""
+    n = len(metrics_per_photo)
+    if n == 0:
+        return {"model": model, "photos": 0}
+
+    input_tokens = sum(m["input_tokens"] for m in metrics_per_photo.values())
+    output_tokens = sum(m["output_tokens"] for m in metrics_per_photo.values())
+    total_ms = sum(m["total_ms"] for m in metrics_per_photo.values())
+    eval_ms = sum(m["eval_ms"] for m in metrics_per_photo.values())
+
+    # Средняя скорость генерации по всему прогону: все выходные токены на всё
+    # время генерации (устойчивее, чем среднее из пофотных tok_per_sec).
+    avg_tok_per_sec = (
+        round(output_tokens / eval_ms * 1000, 1) if eval_ms else None
+    )
+
+    slowest_path, slowest = max(
+        metrics_per_photo.items(), key=lambda kv: kv[1]["total_ms"]
+    )
+
+    return {
+        "model": model,
+        "photos": n,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+        "ollama_total_ms": round(total_ms, 1),
+        "avg_ms_per_photo": round(total_ms / n, 1),
+        "avg_tok_per_sec": avg_tok_per_sec,
+        "slowest_photo": {
+            "path": slowest_path,
+            "total_ms": slowest["total_ms"],
+        },
+    }
+
+
+def write_stats(
+    metrics_per_photo: dict[str, dict], model: str, stats_path: Path
+) -> None:
+    """Считает сводку, сохраняет stats.json и печатает итоговую таблицу."""
+    summary = build_summary(metrics_per_photo, model)
+
+    with stats_path.open("w", encoding="utf-8") as f:
+        json.dump(
+            {"summary": summary, "per_photo": metrics_per_photo},
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    _print_stats(summary, stats_path)
+
+
+def _fmt_ms(ms: float) -> str:
+    """Форматирует миллисекунды в человекочитаемый вид (с / м с)."""
+    seconds = ms / 1000
+    if seconds < 60:
+        return f"{seconds:.1f} с"
+    minutes, sec = divmod(int(seconds), 60)
+    return f"{minutes} м {sec} с"
+
+
+def _print_stats(summary: dict, stats_path: Path) -> None:
+    if summary.get("photos", 0) == 0:
+        console.print(
+            "\n[yellow]Статистика недоступна: ни одного успешного вызова.[/]"
+        )
+        return
+
+    table = Table(title="Статистика вызовов Ollama", border_style="magenta")
+    table.add_column("Метрика", style="bold")
+    table.add_column("Значение", justify="right", style="magenta")
+
+    table.add_row("Модель", str(summary["model"]))
+    table.add_row("Успешных вызовов", str(summary["photos"]))
+    table.add_row("Общее время (Ollama)", _fmt_ms(summary["ollama_total_ms"]))
+    table.add_row("Среднее на фото", _fmt_ms(summary["avg_ms_per_photo"]))
+    table.add_row("Input токенов", f"{summary['input_tokens']:,}".replace(",", " "))
+    table.add_row(
+        "Output токенов", f"{summary['output_tokens']:,}".replace(",", " ")
+    )
+    speed = summary["avg_tok_per_sec"]
+    table.add_row("Скорость генерации", f"{speed} ток/с" if speed else "—")
+    slowest = summary["slowest_photo"]
+    table.add_row(
+        "Самое медленное",
+        f"{Path(slowest['path']).name} ({_fmt_ms(slowest['total_ms'])})",
+    )
+
+    console.print()
+    console.print(table)
+    console.print(f"[bold green]✓ Статистика сохранена:[/] {stats_path}")
 
 
 # --- Раскладка фото по каталогам -------------------------------------------
@@ -602,6 +741,11 @@ def main() -> None:
         "-o", "--output", default="result.json", help="JSON-файл с результатом."
     )
     parser.add_argument(
+        "--stats",
+        help="JSON-файл со статистикой вызовов "
+        "(по умолчанию — <output>_stats.json).",
+    )
+    parser.add_argument(
         "-r", "--recursive", action="store_true", help="Искать во вложенных папках."
     )
     parser.add_argument(
@@ -633,8 +777,13 @@ def main() -> None:
     if not directory.is_dir():
         console.print(f"[red]Каталог не найден:[/] {directory}")
         sys.exit(1)
+    stats_output = Path(args.stats).expanduser() if args.stats else None
     results = run_classification(
-        cfg, directory, args.recursive, Path(args.output).expanduser()
+        cfg,
+        directory,
+        args.recursive,
+        Path(args.output).expanduser(),
+        stats_output=stats_output,
     )
 
     if args.organize and results:

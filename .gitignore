@@ -1,4 +1,15 @@
 data
 result.json
+result_stats.json
 __pycache__
 .DS_Store
+.gstack/
+validation/.cache/
+validation/.cache_ai/
+validation/.ai_batch*.json
+validation/plots/
+graphify-out/
+
+# Выборка, разметка и метрики — рабочие данные, а не код: воспроизводятся
+# из data/ командами sample.py и ai_review.py.
+*.tsv
